@@ -1,0 +1,575 @@
+
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+import tensorflow as tf
+
+from tensorflow.keras import layers, models
+from tensorflow.keras.datasets import cifar10
+from tensorflow.keras.applications import MobileNetV2
+from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
+
+
+
+os.makedirs("outputs", exist_ok=True)
+
+EPOCHS = 5
+BATCH_SIZE = 64
+NUM_CLASSES = 10
+IMG_SIZE = 96
+
+np.random.seed(42)
+tf.random.set_seed(42)
+
+class_names = [
+    'airplane', 'automobile', 'bird', 'cat', 'deer',
+    'dog', 'frog', 'horse', 'ship', 'truck'
+]
+
+
+
+(x_train, y_train), (x_test, y_test) = cifar10.load_data()
+
+# Use a subset to reduce training time
+x_train = x_train[:5000]
+y_train = y_train[:5000]
+
+x_test = x_test[:1000]
+y_test = y_test[:1000]
+
+print("Training data:", x_train.shape)
+print("Testing data:", x_test.shape)
+
+
+
+data_augmentation = models.Sequential([
+    layers.RandomFlip("horizontal"),
+    layers.RandomRotation(0.1),
+    layers.RandomZoom(0.1),
+])
+
+
+
+def build_plain_cnn():
+
+    inputs = layers.Input(shape=(32, 32, 3))
+
+    x = layers.Rescaling(1./255)(inputs)
+
+    x = layers.Conv2D(32, 3, padding='same',
+                      activation='relu')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling2D()(x)
+
+    x = layers.Conv2D(64, 3, padding='same',
+                      activation='relu')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling2D()(x)
+
+    x = layers.Conv2D(128, 3, padding='same',
+                      activation='relu')(x)
+    x = layers.BatchNormalization()(x)
+
+    x = layers.GlobalAveragePooling2D()(x)
+    x = layers.Dense(128, activation='relu')(x)
+    x = layers.Dropout(0.3)(x)
+
+    outputs = layers.Dense(NUM_CLASSES,
+                           activation='softmax')(x)
+
+    model = models.Model(inputs, outputs)
+
+    model.compile(
+        optimizer='adam',
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy']
+    )
+
+    return model
+
+
+# ==========================================
+# 5. RESIDUAL BLOCK
+# ==========================================
+
+def residual_block(x, filters):
+
+    shortcut = x
+
+    x = layers.Conv2D(filters, 3, padding='same',
+                      use_bias=False)(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Activation('relu')(x)
+
+    x = layers.Conv2D(filters, 3, padding='same',
+                      use_bias=False)(x)
+    x = layers.BatchNormalization()(x)
+
+    # Match shortcut dimensions if necessary
+    if shortcut.shape[-1] != filters:
+        shortcut = layers.Conv2D(
+            filters, 1, padding='same',
+            use_bias=False
+        )(shortcut)
+
+        shortcut = layers.BatchNormalization()(shortcut)
+
+    # Residual connection
+    x = layers.Add()([x, shortcut])
+    x = layers.Activation('relu')(x)
+
+    return x
+
+
+# ==========================================
+# 6. BUILD RESIDUAL CNN
+# ==========================================
+
+def build_residual_cnn():
+
+    inputs = layers.Input(shape=(32, 32, 3))
+
+    x = layers.Rescaling(1./255)(inputs)
+
+    x = layers.Conv2D(32, 3, padding='same',
+                      activation='relu')(x)
+
+    x = residual_block(x, 32)
+
+    x = layers.MaxPooling2D()(x)
+
+    x = residual_block(x, 64)
+
+    x = layers.MaxPooling2D()(x)
+
+    x = residual_block(x, 128)
+
+    x = layers.GlobalAveragePooling2D()(x)
+
+    x = layers.Dense(128, activation='relu')(x)
+    x = layers.Dropout(0.3)(x)
+
+    outputs = layers.Dense(NUM_CLASSES,
+                           activation='softmax')(x)
+
+    model = models.Model(inputs, outputs)
+
+    model.compile(
+        optimizer='adam',
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy']
+    )
+
+    return model
+
+
+# ==========================================
+# 7. TRAIN PLAIN CNN
+# ==========================================
+
+print("\nTraining Plain CNN...")
+
+plain_model = build_plain_cnn()
+
+plain_history = plain_model.fit(
+    x_train, y_train,
+    epochs=EPOCHS,
+    batch_size=BATCH_SIZE,
+    validation_split=0.2,
+    verbose=1
+)
+
+plain_loss, plain_acc = plain_model.evaluate(
+    x_test, y_test, verbose=0
+)
+
+print("Plain CNN Accuracy:", plain_acc * 100)
+
+
+# ==========================================
+# 8. TRAIN RESIDUAL CNN
+# ==========================================
+
+print("\nTraining Residual CNN...")
+
+residual_model = build_residual_cnn()
+
+residual_history = residual_model.fit(
+    x_train, y_train,
+    epochs=EPOCHS,
+    batch_size=BATCH_SIZE,
+    validation_split=0.2,
+    verbose=1
+)
+
+residual_loss, residual_acc = residual_model.evaluate(
+    x_test, y_test, verbose=0
+)
+
+print("Residual CNN Accuracy:", residual_acc * 100)
+
+
+# ==========================================
+# 9. COMPARE PLAIN AND RESIDUAL CNN
+# ==========================================
+
+plt.figure(figsize=(8, 5))
+
+plt.plot(plain_history.history['val_accuracy'],
+         label='Plain CNN')
+
+plt.plot(residual_history.history['val_accuracy'],
+         label='Residual CNN')
+
+plt.title("Plain CNN vs Residual CNN")
+plt.xlabel("Epochs")
+plt.ylabel("Validation Accuracy")
+plt.legend()
+plt.savefig("outputs/cnn_comparison.png")
+plt.show()
+
+
+# ==========================================
+# 10. PREPARE DATA FOR MOBILENETV2
+# ==========================================
+
+# Resize CIFAR-10 images to 96x96
+# MobileNetV2 expects larger input images
+
+def prepare_transfer_data(images):
+
+    images = tf.cast(images, tf.float32)
+
+    images = tf.image.resize(
+        images, (IMG_SIZE, IMG_SIZE)
+    )
+
+    return images
+
+
+train_images = prepare_transfer_data(x_train)
+test_images = prepare_transfer_data(x_test)
+
+
+# ==========================================
+# 11. LOAD PRETRAINED MOBILENETV2
+# ==========================================
+
+base_model = MobileNetV2(
+    weights='imagenet',
+    include_top=False,
+    input_shape=(IMG_SIZE, IMG_SIZE, 3)
+)
+
+# Freeze pretrained layers
+base_model.trainable = False
+
+print("\nMobileNetV2 loaded successfully")
+print("Total layers:", len(base_model.layers))
+
+
+
+
+def build_transfer_model():
+
+    inputs = layers.Input(shape=(IMG_SIZE, IMG_SIZE, 3))
+
+    x = data_augmentation(inputs)
+
+    x = layers.Lambda(preprocess_input)(x)
+
+    x = base_model(x, training=False)
+
+    x = layers.GlobalAveragePooling2D()(x)
+
+    x = layers.BatchNormalization()(x)
+
+    x = layers.Dropout(0.3)(x)
+
+    outputs = layers.Dense(
+        NUM_CLASSES,
+        activation='softmax'
+    )(x)
+
+    model = models.Model(inputs, outputs)
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(0.001),
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy']
+    )
+
+    return model
+
+
+transfer_model = build_transfer_model()
+
+
+
+
+print("\nTraining Frozen Feature Extraction Model...")
+
+frozen_history = transfer_model.fit(
+    train_images, y_train,
+    epochs=EPOCHS,
+    batch_size=BATCH_SIZE,
+    validation_split=0.2,
+    verbose=1
+)
+
+frozen_loss, frozen_acc = transfer_model.evaluate(
+    test_images, y_test, verbose=0
+)
+
+print("Frozen Feature Extraction Accuracy:",
+      frozen_acc * 100)
+
+
+
+
+print("\nStarting Partial Fine-Tuning...")
+
+# Unfreeze the last 30 layers
+base_model.trainable = True
+
+for layer in base_model.layers[:-30]:
+    layer.trainable = False
+
+# Keep Batch Normalization layers frozen
+for layer in base_model.layers:
+    if isinstance(layer, layers.BatchNormalization):
+        layer.trainable = False
+
+# Use a smaller learning rate
+transfer_model.compile(
+    optimizer=tf.keras.optimizers.Adam(0.00001),
+    loss='sparse_categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+fine_history = transfer_model.fit(
+    train_images, y_train,
+    epochs=EPOCHS,
+    batch_size=BATCH_SIZE,
+    validation_split=0.2,
+    verbose=1
+)
+
+fine_loss, fine_acc = transfer_model.evaluate(
+    test_images, y_test, verbose=0
+)
+
+print("Fine-Tuning Accuracy:", fine_acc * 100)
+
+
+
+
+methods = [
+    'Plain CNN',
+    'Residual CNN',
+    'Frozen Features',
+    'Partial Fine-Tuning'
+]
+
+accuracies = [
+    plain_acc * 100,
+    residual_acc * 100,
+    frozen_acc * 100,
+    fine_acc * 100
+]
+
+plt.figure(figsize=(9, 5))
+
+plt.bar(methods, accuracies)
+
+plt.title("CNN and Transfer Learning Accuracy Comparison")
+plt.ylabel("Test Accuracy (%)")
+plt.xticks(rotation=15)
+
+plt.savefig("outputs/model_comparison.png")
+plt.show()
+
+for method, accuracy in zip(methods, accuracies):
+    print(f"{method}: {accuracy:.2f}%")
+
+
+# ==========================================
+# 16. FEATURE MAP VISUALIZATION
+# ==========================================
+
+# Display feature maps from the third convolution
+# in the plain CNN
+
+conv_layer = None
+
+for layer in plain_model.layers:
+    if isinstance(layer, layers.Conv2D):
+        conv_layer = layer
+
+# Select an intermediate convolutional layer
+conv_layers = [
+    layer for layer in plain_model.layers
+    if isinstance(layer, layers.Conv2D)
+]
+
+feature_model = models.Model(
+    inputs=plain_model.input,
+    outputs=conv_layers[-1].output
+)
+
+sample_image = x_test[0:1]
+
+feature_maps = feature_model.predict(
+    sample_image, verbose=0
+)
+
+plt.figure(figsize=(12, 8))
+
+for i in range(min(16, feature_maps.shape[-1])):
+
+    plt.subplot(4, 4, i + 1)
+
+    plt.imshow(feature_maps[0, :, :, i],
+               cmap='viridis')
+
+    plt.axis('off')
+    plt.title(f"Map {i+1}")
+
+plt.suptitle("CNN Feature Maps")
+plt.tight_layout()
+
+plt.savefig("outputs/feature_maps.png")
+plt.show()
+
+
+
+
+last_conv_layer = base_model.get_layer('out_relu')
+
+# Extract convolutional feature maps and final base output
+feature_extractor = models.Model(
+    inputs=base_model.input,
+    outputs=[
+        last_conv_layer.output,
+        base_model.output
+    ]
+)
+
+# Obtain the trained classification head
+gap_layer = transfer_model.layers[-4]
+bn_layer = transfer_model.layers[-3]
+dropout_layer = transfer_model.layers[-2]
+classifier_layer = transfer_model.layers[-1]
+
+
+def make_gradcam(image):
+
+    # Apply resizing and preprocessing
+    image = tf.cast(image, tf.float32)
+    image = tf.image.resize(
+        image, (IMG_SIZE, IMG_SIZE)
+    )
+
+    image = tf.expand_dims(image, axis=0)
+
+    # No augmentation during explanation
+    image = preprocess_input(image)
+
+    with tf.GradientTape() as tape:
+
+        conv_outputs, base_outputs = feature_extractor(
+            image, training=False
+        )
+
+        tape.watch(conv_outputs)
+
+        x = gap_layer(base_outputs)
+        x = bn_layer(x, training=False)
+        x = dropout_layer(x, training=False)
+
+        predictions = classifier_layer(x)
+
+        predicted_class = tf.argmax(
+            predictions[0]
+        )
+
+        class_score = predictions[:, predicted_class]
+
+    gradients = tape.gradient(
+        class_score, conv_outputs
+    )
+
+    # Average gradients across spatial dimensions
+    weights = tf.reduce_mean(
+        gradients, axis=(1, 2)
+    )
+
+    conv_outputs = conv_outputs[0]
+    weights = weights[0]
+
+    cam = tf.reduce_sum(
+        conv_outputs * weights,
+        axis=-1
+    )
+
+    cam = tf.maximum(cam, 0)
+
+    cam = cam / (
+        tf.reduce_max(cam) + tf.keras.backend.epsilon()
+    )
+
+    cam = tf.image.resize(
+        cam[..., tf.newaxis],
+        (32, 32)
+    )
+
+    return cam.numpy().squeeze(), int(predicted_class.numpy())
+
+
+
+sample = x_test[0]
+
+heatmap, predicted_class = make_gradcam(sample)
+
+plt.figure(figsize=(10, 4))
+
+plt.subplot(1, 2, 1)
+
+plt.imshow(sample)
+plt.title("Original Image")
+plt.axis('off')
+
+plt.subplot(1, 2, 2)
+
+plt.imshow(sample)
+plt.imshow(heatmap, cmap='jet', alpha=0.5)
+
+plt.title(
+    "Grad-CAM: " + class_names[predicted_class]
+)
+
+plt.axis('off')
+
+plt.tight_layout()
+
+plt.savefig("outputs/gradcam.png")
+plt.show()
+
+
+# ==========================================
+# 18. FINAL RESULTS
+# ==========================================
+
+print("\n========== FINAL RESULTS ==========")
+
+print(f"Plain CNN: {plain_acc*100:.2f}%")
+
+print(f"Residual CNN: {residual_acc*100:.2f}%")
+
+print(f"Frozen Feature Extraction: {frozen_acc*100:.2f}%")
+
+print(f"Partial Fine-Tuning: {fine_acc*100:.2f}%")
+
+print("\nAll visualizations saved in outputs folder.")
+
+print("\nPROJECT EXECUTION COMPLETED!")
