@@ -1,0 +1,956 @@
+
+import os
+import re
+import random
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from collections import Counter
+from datasets import load_dataset
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    classification_report,
+    confusion_matrix
+)
+from torch.utils.data import Dataset, DataLoader
+from tqdm import tqdm
+
+
+# ==========================================
+# 1. CONFIGURATION
+# ==========================================
+
+SEED = 42
+MAX_VOCAB = 30000
+MAX_WORDS = 100
+MAX_CHARS = 400
+
+EMBED_DIM = 128
+CHAR_EMBED_DIM = 32
+NUM_FILTERS = 100
+
+BATCH_SIZE = 128
+EPOCHS = 5
+LEARNING_RATE = 0.001
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+os.makedirs("results", exist_ok=True)
+os.makedirs("models", exist_ok=True)
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+print("Using device:", DEVICE)
+
+
+# ==========================================
+# 2. LOAD AG NEWS DATASET
+# ==========================================
+
+print("\nLoading AG News dataset...")
+
+dataset = load_dataset("ag_news")
+
+train_data = dataset["train"]
+test_data = dataset["test"]
+
+texts = train_data["text"]
+labels = train_data["label"]
+
+X_train, X_val, y_train, y_val = train_test_split(
+    texts,
+    labels,
+    test_size=0.1,
+    random_state=SEED,
+    stratify=labels
+)
+
+X_test = test_data["text"]
+y_test = test_data["label"]
+
+print("Training samples:", len(X_train))
+print("Validation samples:", len(X_val))
+print("Testing samples:", len(X_test))
+
+
+# ==========================================
+# 3. TEXT PREPROCESSING
+# ==========================================
+
+def tokenize(text):
+    return re.findall(r"\b\w+\b", text.lower())
+
+
+# ==========================================
+# 4. BUILD WORD VOCABULARY
+# ==========================================
+
+print("\nBuilding word vocabulary...")
+
+counter = Counter()
+
+for text in X_train:
+    counter.update(tokenize(text))
+
+word_vocab = {
+    "<PAD>": 0,
+    "<UNK>": 1
+}
+
+for word, count in counter.most_common(MAX_VOCAB - 2):
+    word_vocab[word] = len(word_vocab)
+
+print("Vocabulary size:", len(word_vocab))
+
+
+# ==========================================
+# 5. CHARACTER VOCABULARY
+# ==========================================
+
+characters = "abcdefghijklmnopqrstuvwxyz0123456789 .,!?'-:;/()"
+
+char_vocab = {
+    "<PAD>": 0,
+    "<UNK>": 1
+}
+
+for char in characters:
+    char_vocab[char] = len(char_vocab)
+
+
+# ==========================================
+# 6. ENCODING FUNCTIONS
+# ==========================================
+
+def encode_words(text):
+
+    tokens = tokenize(text)
+
+    ids = [
+        word_vocab.get(word, 1)
+        for word in tokens[:MAX_WORDS]
+    ]
+
+    ids += [0] * (MAX_WORDS - len(ids))
+
+    return ids
+
+
+def encode_chars(text):
+
+    text = text.lower()[:MAX_CHARS]
+
+    ids = [
+        char_vocab.get(char, 1)
+        for char in text
+    ]
+
+    ids += [0] * (MAX_CHARS - len(ids))
+
+    return ids
+
+
+# ==========================================
+# 7. PYTORCH DATASET
+# ==========================================
+
+class AGNewsDataset(Dataset):
+
+    def __init__(self, texts, labels):
+
+        self.texts = texts
+        self.labels = labels
+
+    def __len__(self):
+        return len(self.texts)
+
+    def __getitem__(self, index):
+
+        text = self.texts[index]
+
+        words = encode_words(text)
+        chars = encode_chars(text)
+
+        label = self.labels[index]
+
+        return (
+            torch.tensor(words, dtype=torch.long),
+            torch.tensor(chars, dtype=torch.long),
+            torch.tensor(label, dtype=torch.long)
+        )
+
+
+train_dataset = AGNewsDataset(X_train, y_train)
+val_dataset = AGNewsDataset(X_val, y_val)
+test_dataset = AGNewsDataset(X_test, y_test)
+
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=True
+)
+
+val_loader = DataLoader(
+    val_dataset,
+    batch_size=BATCH_SIZE
+)
+
+test_loader = DataLoader(
+    test_dataset,
+    batch_size=BATCH_SIZE
+)
+
+
+# ==========================================
+# 8. MODEL 1: MEAN-POOLED EMBEDDING BASELINE
+# ==========================================
+
+class MeanPoolingModel(nn.Module):
+
+    def __init__(self, vocab_size):
+
+        super().__init__()
+
+        self.embedding = nn.Embedding(
+            vocab_size,
+            EMBED_DIM,
+            padding_idx=0
+        )
+
+        self.fc = nn.Linear(EMBED_DIM, 4)
+
+    def forward(self, words, chars=None):
+
+        embedded = self.embedding(words)
+
+        mask = (words != 0).unsqueeze(-1).float()
+
+        summed = (embedded * mask).sum(dim=1)
+
+        denominator = mask.sum(dim=1).clamp(min=1)
+
+        pooled = summed / denominator
+
+        return self.fc(pooled)
+
+
+# ==========================================
+# 9. MULTI-KERNEL CNN
+# ==========================================
+
+class MultiKernelCNN(nn.Module):
+
+    def __init__(self, vocab_size):
+
+        super().__init__()
+
+        self.embedding = nn.Embedding(
+            vocab_size,
+            EMBED_DIM,
+            padding_idx=0
+        )
+
+        self.convs = nn.ModuleList([
+            nn.Conv1d(
+                EMBED_DIM,
+                NUM_FILTERS,
+                kernel_size=k,
+                padding="same"
+            )
+            for k in [3, 4, 5]
+        ])
+
+        self.dropout = nn.Dropout(0.4)
+
+        self.fc = nn.Linear(
+            NUM_FILTERS * 3,
+            4
+        )
+
+    def forward(self, words, chars=None):
+
+        embedded = self.embedding(words)
+
+        embedded = embedded.transpose(1, 2)
+
+        features = []
+
+        for conv in self.convs:
+
+            output = torch.relu(conv(embedded))
+
+            pooled = torch.max(output, dim=2)[0]
+
+            features.append(pooled)
+
+        combined = torch.cat(features, dim=1)
+
+        combined = self.dropout(combined)
+
+        return self.fc(combined)
+
+
+# ==========================================
+# 10. MODEL 3: CHARACTER-WORD FEATURE FUSION
+# ==========================================
+
+class CharacterWordFusionCNN(nn.Module):
+
+    def __init__(self, vocab_size, char_vocab_size):
+
+        super().__init__()
+
+        # Word-level branch
+
+        self.word_embedding = nn.Embedding(
+            vocab_size,
+            EMBED_DIM,
+            padding_idx=0
+        )
+
+        self.word_convs = nn.ModuleList([
+            nn.Conv1d(
+                EMBED_DIM,
+                NUM_FILTERS,
+                kernel_size=k,
+                padding="same"
+            )
+            for k in [3, 4, 5]
+        ])
+
+        # Character-level branch
+
+        self.char_embedding = nn.Embedding(
+            char_vocab_size,
+            CHAR_EMBED_DIM,
+            padding_idx=0
+        )
+
+        self.char_convs = nn.ModuleList([
+            nn.Conv1d(
+                CHAR_EMBED_DIM,
+                64,
+                kernel_size=k,
+                padding="same"
+            )
+            for k in [3, 5]
+        ])
+
+        # Feature fusion classifier
+
+        self.dropout = nn.Dropout(0.4)
+
+        self.fc = nn.Linear(
+            (NUM_FILTERS * 3) + (64 * 2),
+            4
+        )
+
+    def forward(self, words, chars):
+
+        # Word features
+
+        word_emb = self.word_embedding(words)
+        word_emb = word_emb.transpose(1, 2)
+
+        word_features = []
+
+        for conv in self.word_convs:
+
+            output = torch.relu(conv(word_emb))
+
+            pooled = torch.max(output, dim=2)[0]
+
+            word_features.append(pooled)
+
+        word_features = torch.cat(
+            word_features,
+            dim=1
+        )
+
+        # Character features
+
+        char_emb = self.char_embedding(chars)
+        char_emb = char_emb.transpose(1, 2)
+
+        char_features = []
+
+        for conv in self.char_convs:
+
+            output = torch.relu(conv(char_emb))
+
+            pooled = torch.max(output, dim=2)[0]
+
+            char_features.append(pooled)
+
+        char_features = torch.cat(
+            char_features,
+            dim=1
+        )
+
+        # Character-word fusion
+
+        combined = torch.cat(
+            [word_features, char_features],
+            dim=1
+        )
+
+        combined = self.dropout(combined)
+
+        return self.fc(combined)
+
+
+# ==========================================
+# 11. TRAINING FUNCTION
+# ==========================================
+
+def train_model(model, train_loader, val_loader, name):
+
+    model = model.to(DEVICE)
+
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=LEARNING_RATE
+    )
+
+    criterion = nn.CrossEntropyLoss()
+
+    history = {
+        "train_loss": [],
+        "val_loss": [],
+        "val_accuracy": []
+    }
+
+    print("\nTraining:", name)
+
+    for epoch in range(EPOCHS):
+
+        model.train()
+
+        total_loss = 0
+
+        for words, chars, labels in tqdm(
+            train_loader,
+            desc=f"{name} Epoch {epoch+1}"
+        ):
+
+            words = words.to(DEVICE)
+            chars = chars.to(DEVICE)
+            labels = labels.to(DEVICE)
+
+            optimizer.zero_grad()
+
+            if name == "Mean Pooling":
+                outputs = model(words)
+
+            elif name == "Multi-Kernel CNN":
+                outputs = model(words)
+
+            else:
+                outputs = model(words, chars)
+
+            loss = criterion(outputs, labels)
+
+            loss.backward()
+
+            optimizer.step()
+
+            total_loss += loss.item()
+
+        avg_train_loss = total_loss / len(train_loader)
+
+        # Validation
+
+        model.eval()
+
+        val_loss = 0
+        predictions = []
+        actual = []
+
+        with torch.no_grad():
+
+            for words, chars, labels in val_loader:
+
+                words = words.to(DEVICE)
+                chars = chars.to(DEVICE)
+                labels = labels.to(DEVICE)
+
+                if name == "Mean Pooling":
+                    outputs = model(words)
+
+                elif name == "Multi-Kernel CNN":
+                    outputs = model(words)
+
+                else:
+                    outputs = model(words, chars)
+
+                loss = criterion(outputs, labels)
+
+                val_loss += loss.item()
+
+                predicted = outputs.argmax(dim=1)
+
+                predictions.extend(
+                    predicted.cpu().numpy()
+                )
+
+                actual.extend(
+                    labels.cpu().numpy()
+                )
+
+        avg_val_loss = val_loss / len(val_loader)
+
+        val_accuracy = accuracy_score(
+            actual,
+            predictions
+        )
+
+        history["train_loss"].append(avg_train_loss)
+        history["val_loss"].append(avg_val_loss)
+        history["val_accuracy"].append(val_accuracy)
+
+        print(
+            f"Epoch {epoch+1}/{EPOCHS} | "
+            f"Train Loss: {avg_train_loss:.4f} | "
+            f"Val Loss: {avg_val_loss:.4f} | "
+            f"Val Accuracy: {val_accuracy:.4f}"
+        )
+
+    torch.save(
+        model.state_dict(),
+        f"models/{name.lower().replace(' ', '_').replace('-', '_')}.pth"
+    )
+
+    return model, history
+
+
+# ==========================================
+# 12. MODEL EVALUATION
+# ==========================================
+
+def evaluate_model(model, loader, name):
+
+    model.eval()
+
+    predictions = []
+    actual = []
+
+    with torch.no_grad():
+
+        for words, chars, labels in tqdm(
+            loader,
+            desc=f"Evaluating {name}"
+        ):
+
+            words = words.to(DEVICE)
+            chars = chars.to(DEVICE)
+
+            if name == "Mean Pooling":
+                outputs = model(words)
+
+            elif name == "Multi-Kernel CNN":
+                outputs = model(words)
+
+            else:
+                outputs = model(words, chars)
+
+            predicted = outputs.argmax(dim=1)
+
+            predictions.extend(
+                predicted.cpu().numpy()
+            )
+
+            actual.extend(
+                labels.numpy()
+            )
+
+    accuracy = accuracy_score(actual, predictions)
+
+    macro_f1 = f1_score(
+        actual,
+        predictions,
+        average="macro"
+    )
+
+    print("\n", name)
+    print("Accuracy:", round(accuracy, 4))
+    print("Macro F1:", round(macro_f1, 4))
+
+    print(
+        classification_report(
+            actual,
+            predictions,
+            target_names=[
+                "World",
+                "Sports",
+                "Business",
+                "Sci/Tech"
+            ],
+            zero_division=0
+        )
+    )
+
+    cm = confusion_matrix(actual, predictions)
+
+    plt.figure(figsize=(7, 5))
+
+    sns.heatmap(
+        cm,
+        annot=True,
+        fmt="d",
+        cmap="Blues",
+        xticklabels=[
+            "World", "Sports", "Business", "Sci/Tech"
+        ],
+        yticklabels=[
+            "World", "Sports", "Business", "Sci/Tech"
+        ]
+    )
+
+    plt.xlabel("Predicted Label")
+    plt.ylabel("Actual Label")
+    plt.title(f"Confusion Matrix - {name}")
+
+    plt.tight_layout()
+
+    filename = name.lower().replace(" ", "_").replace("-", "_")
+
+    plt.savefig(
+        f"results/confusion_matrix_{filename}.png"
+    )
+
+    plt.close()
+
+    return accuracy, macro_f1
+
+
+# ==========================================
+# 13. SPELLING ERROR ROBUSTNESS TEST
+# ==========================================
+
+def introduce_spelling_errors(text):
+
+    words = text.split()
+
+    result = []
+
+    for word in words:
+
+        if len(word) > 4 and random.random() < 0.15:
+
+            position = random.randint(
+                1, len(word) - 2
+            )
+
+            word = (
+                word[:position]
+                + word[position + 1]
+                + word[position]
+                + word[position + 2:]
+            )
+
+        result.append(word)
+
+    return " ".join(result)
+
+
+class NoisyTestDataset(Dataset):
+
+    def __init__(self, texts, labels):
+
+        self.texts = [
+            introduce_spelling_errors(t)
+            for t in texts
+        ]
+
+        self.labels = labels
+
+    def __len__(self):
+        return len(self.texts)
+
+    def __getitem__(self, index):
+
+        text = self.texts[index]
+
+        return (
+            torch.tensor(
+                encode_words(text),
+                dtype=torch.long
+            ),
+            torch.tensor(
+                encode_chars(text),
+                dtype=torch.long
+            ),
+            torch.tensor(
+                self.labels[index],
+                dtype=torch.long
+            )
+        )
+
+
+# ==========================================
+# 14. MAIN EXPERIMENT
+# ==========================================
+
+def main():
+
+    results = []
+    histories = {}
+
+    models = [
+        (
+            "Mean Pooling",
+            MeanPoolingModel(len(word_vocab))
+        ),
+        (
+            "Multi-Kernel CNN",
+            MultiKernelCNN(len(word_vocab))
+        ),
+        (
+            "Character Word Fusion",
+            CharacterWordFusionCNN(
+                len(word_vocab),
+                len(char_vocab)
+            )
+        )
+    ]
+
+    trained_models = {}
+
+    # Train and evaluate all models
+
+    for name, model in models:
+
+        trained_model, history = train_model(
+            model,
+            train_loader,
+            val_loader,
+            name
+        )
+
+        trained_models[name] = trained_model
+        histories[name] = history
+
+        accuracy, macro_f1 = evaluate_model(
+            trained_model,
+            test_loader,
+            name
+        )
+
+        results.append({
+            "Model": name,
+            "Test Accuracy": accuracy,
+            "Macro F1": macro_f1
+        })
+
+    # Ablation study
+
+    results_df = pd.DataFrame(results)
+
+    results_df.to_csv(
+        "results/model_comparison.csv",
+        index=False
+    )
+
+    print("\nMODEL COMPARISON")
+    print(results_df.to_string(index=False))
+
+    # ======================================
+    # 15. LOSS AND ACCURACY GRAPHS
+    # ======================================
+
+    for name, history in histories.items():
+
+        plt.figure(figsize=(8, 5))
+
+        plt.plot(
+            history["train_loss"],
+            label="Training Loss"
+        )
+
+        plt.plot(
+            history["val_loss"],
+            label="Validation Loss"
+        )
+
+        plt.title(f"Loss Curve - {name}")
+        plt.xlabel("Epoch")
+        plt.ylabel("Loss")
+        plt.legend()
+        plt.grid()
+
+        plt.tight_layout()
+
+        filename = name.lower().replace(" ", "_").replace("-", "_")
+
+        plt.savefig(
+            f"results/loss_{filename}.png"
+        )
+
+        plt.close()
+
+    plt.figure(figsize=(8, 5))
+
+    for name, history in histories.items():
+
+        plt.plot(
+            range(1, EPOCHS + 1),
+            history["val_accuracy"],
+            marker="o",
+            label=name
+        )
+
+    plt.title("Validation Accuracy Comparison")
+    plt.xlabel("Epoch")
+    plt.ylabel("Accuracy")
+    plt.legend()
+    plt.grid()
+
+    plt.tight_layout()
+
+    plt.savefig(
+        "results/accuracy_comparison.png"
+    )
+
+    plt.close()
+
+    # ======================================
+    # 16. SPELLING ROBUSTNESS EVALUATION
+    # ======================================
+
+    print("\nTesting robustness to spelling errors...")
+
+    random.seed(SEED)
+
+    noisy_dataset = NoisyTestDataset(
+        X_test,
+        y_test
+    )
+
+    noisy_loader = DataLoader(
+        noisy_dataset,
+        batch_size=BATCH_SIZE
+    )
+
+    robustness_results = []
+
+    for name, model in trained_models.items():
+
+        noisy_accuracy, noisy_f1 = evaluate_noisy(
+            model,
+            noisy_loader,
+            name
+        )
+
+        robustness_results.append({
+            "Model": name,
+            "Noisy Accuracy": noisy_accuracy,
+            "Noisy Macro F1": noisy_f1
+        })
+
+    robustness_df = pd.DataFrame(
+        robustness_results
+    )
+
+    robustness_df.to_csv(
+        "results/robustness_comparison.csv",
+        index=False
+    )
+
+    print("\nROBUSTNESS COMPARISON")
+    print(robustness_df.to_string(index=False))
+
+    # Robustness graph
+
+    plt.figure(figsize=(8, 5))
+
+    plt.bar(
+        robustness_df["Model"],
+        robustness_df["Noisy Accuracy"]
+    )
+
+    plt.title("Accuracy Under Spelling Errors")
+    plt.xlabel("Model")
+    plt.ylabel("Accuracy")
+    plt.xticks(rotation=15)
+    plt.tight_layout()
+
+    plt.savefig(
+        "results/robustness_comparison.png"
+    )
+
+    plt.close()
+
+    print("\nEXPERIMENT COMPLETED!")
+    print("Check the results folder for graphs and CSV files.")
+    print("Check the models folder for saved model weights.")
+
+
+# ==========================================
+# 17. NOISY DATA EVALUATION
+# ==========================================
+
+def evaluate_noisy(model, loader, name):
+
+    model.eval()
+
+    predictions = []
+    actual = []
+
+    with torch.no_grad():
+
+        for words, chars, labels in loader:
+
+            words = words.to(DEVICE)
+            chars = chars.to(DEVICE)
+
+            if name == "Mean Pooling":
+                outputs = model(words)
+
+            elif name == "Multi-Kernel CNN":
+                outputs = model(words)
+
+            else:
+                outputs = model(words, chars)
+
+            predicted = outputs.argmax(dim=1)
+
+            predictions.extend(
+                predicted.cpu().numpy()
+            )
+
+            actual.extend(
+                labels.numpy()
+            )
+
+    accuracy = accuracy_score(
+        actual, predictions
+    )
+
+    macro_f1 = f1_score(
+        actual,
+        predictions,
+        average="macro"
+    )
+
+    print(
+        f"{name} - Noisy Accuracy: {accuracy:.4f}"
+    )
+
+    return accuracy, macro_f1
+
+
+if __name__ == "__main__":
+    main()
